@@ -222,6 +222,20 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
     failures: list[str] = []
 
     # Find control-plane nodes and worker nodes
+    # Build an IP→row lookup for cross-referencing kubectl node names (which may be IPs)
+    # with pxe mapping rows (which use hostnames).
+    from ..vars.pxeboot_vars import KUBERNETES_NODE_PREFIX  # pylint: disable=import-outside-toplevel
+    ip_to_row: dict[str, dict] = {
+        str(r.get("ADMIN_IP", "")).strip(): r
+        for r in rows
+        if r.get("ADMIN_IP", "").strip()
+    }
+    hostname_to_row: dict[str, dict] = {
+        str(r.get("HOSTNAME", "")).strip(): r
+        for r in rows
+        if r.get("HOSTNAME", "").strip()
+    }
+
     cp_nodes: list[dict] = []
     worker_rows: list[dict] = []
     for node in node_items:
@@ -230,7 +244,6 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
             cp_nodes.append(node)
 
     for row in rows:
-        from ..vars.pxeboot_vars import KUBERNETES_NODE_PREFIX  # pylint: disable=import-outside-toplevel
         if row.get("FUNCTIONAL_GROUP_NAME", "").startswith(KUBERNETES_NODE_PREFIX):
             worker_rows.append(row)
 
@@ -243,32 +256,33 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
             "TC-NFT-004 requires at least 2 control-plane nodes for HA restart test",
         )
 
-    # Pick the non-primary CP to reboot (avoid rebooting the primary to preserve control)
+    # Pick the non-primary CP to reboot (avoid rebooting the primary to preserve control).
+    # kubectl node names may be IPs or hostnames; resolve to the mapping row via both.
+    primary_hostname = str(control.get("HOSTNAME", ""))
+    primary_ip = str(control.get("ADMIN_IP", ""))
+
+    target_cp_row: dict | None = None
     target_cp_name = ""
-    primary_name = str(control.get("HOSTNAME", ""))
+    target_kubectl_name = ""
     for node in cp_nodes:
-        name = str(node.get("metadata", {}).get("name", ""))
-        if name != primary_name:
-            target_cp_name = name
-            break
-
-    if not target_cp_name:
-        return _nft_result(
-            False, summary, fields,
-            "Could not find a non-primary CP node to reboot",
-        )
-
-    # Find the row for the target CP node
-    target_cp_row = None
-    for row in rows:
-        if row.get("HOSTNAME", "") == target_cp_name:
+        node_name = str(node.get("metadata", {}).get("name", ""))
+        # Skip if this is the primary CP (match by hostname or IP)
+        if node_name in (primary_hostname, primary_ip):
+            continue
+        # Resolve node_name to a mapping row (may be IP or hostname)
+        row = ip_to_row.get(node_name) or hostname_to_row.get(node_name)
+        if row:
             target_cp_row = row
+            target_cp_name = str(row.get("HOSTNAME", node_name))
+            # Keep the kubectl node name (IP or hostname as kubectl knows it) for
+            # node-ready checks after reboot.
+            target_kubectl_name = node_name
             break
 
     if not target_cp_row:
         return _nft_result(
             False, summary, fields,
-            f"No mapping row found for target CP node {target_cp_name}",
+            "Could not find a non-primary CP node with a mapping row to reboot",
         )
 
     fields.append(("Target CP node to reboot", target_cp_name))
@@ -323,25 +337,52 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
     else:
         fields.append(("Endpoint during reboot", "remained reachable throughout"))
 
-    # --- POST-REBOOT: wait for etcd health ---
-    deadline = time.time() + ETCD_HEALTH_WAIT_TIMEOUT_SECONDS
+    # --- POST-REBOOT phase 1: wait for rebooted node to rejoin Ready ---
+    # Must complete before the etcd health check; etcd health requires the
+    # rebooted member to be back up before it can report all-healthy.
+    rejoined_deadline = time.time() + ETCD_HEALTH_WAIT_TIMEOUT_SECONDS
+    rejoined = False
+    while time.time() < rejoined_deadline:
+        node_check = remote_command(
+            host, control,
+            PXEBOOT_COMMANDS["kubernetes_node_ready"] % target_kubectl_name,
+        )
+        if node_check.rc == 0:
+            rejoined = True
+            break
+        time.sleep(RECOVERY_POLL_SECONDS)
+
+    fields.append((f"CP node {target_cp_name} rejoined Ready", rejoined))
+    if not rejoined:
+        failures.append(
+            f"Control-plane node {target_cp_name} did not return to Ready "
+            f"within {ETCD_HEALTH_WAIT_TIMEOUT_SECONDS}s after reboot"
+        )
+
+    # --- POST-REBOOT phase 2: verify etcd cluster is fully healthy ---
+    # Start the etcd health deadline only after the node has rejoined (or
+    # after the node-ready wait expires).  This avoids spending all of the
+    # 300 s budget while the rebooted etcd member is still offline.
+    etcd_deadline = time.time() + ETCD_HEALTH_WAIT_TIMEOUT_SECONDS
     etcd_healthy = False
+    # Resolve the etcd pod on the primary (which never rebooted)
     pods_payload = remote_json(
         host, control,
         "KUBECONFIG=/etc/kubernetes/admin.conf kubectl get pods -n kube-system -o json",
     )
+    # nodeName in the cluster may be the IP or the hostname depending on how nodes joined.
     etcd_pod = next(
         (
             p.get("metadata", {}).get("name", "")
             for p in pods_payload.get("items", [])
             if str(p.get("metadata", {}).get("name", "")).startswith("etcd-")
-            and p.get("spec", {}).get("nodeName", "") == primary_name
+            and p.get("spec", {}).get("nodeName", "") in (primary_hostname, primary_ip)
         ),
         "",
     )
 
     if etcd_pod:
-        while time.time() < deadline:
+        while time.time() < etcd_deadline:
             health_result = remote_command(
                 host, control,
                 PXEBOOT_COMMANDS["kubernetes_etcd_health"] % etcd_pod,
@@ -363,34 +404,14 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
         fields.append(("etcd pod", "not found on primary — skipping etcd health check"))
         etcd_healthy = True  # Cannot verify; don't fail
 
-    elapsed_etcd = ETCD_HEALTH_WAIT_TIMEOUT_SECONDS - max(0, deadline - time.time())
+    elapsed_etcd = ETCD_HEALTH_WAIT_TIMEOUT_SECONDS - max(0, etcd_deadline - time.time())
     fields.append(("etcd healthy after reboot", etcd_healthy))
     if etcd_healthy:
         fields.append(("etcd recovery time", f"≤{elapsed_etcd:.0f}s"))
     else:
         failures.append(
             f"etcd did not become fully healthy within "
-            f"{ETCD_HEALTH_WAIT_TIMEOUT_SECONDS}s after CP node restart"
-        )
-
-    # --- POST-REBOOT: verify rebooted node rejoined ---
-    deadline2 = time.time() + ETCD_HEALTH_WAIT_TIMEOUT_SECONDS
-    rejoined = False
-    while time.time() < deadline2:
-        node_check = remote_command(
-            host, control,
-            PXEBOOT_COMMANDS["kubernetes_node_ready"] % target_cp_name,
-        )
-        if node_check.rc == 0:
-            rejoined = True
-            break
-        time.sleep(RECOVERY_POLL_SECONDS)
-
-    fields.append((f"CP node {target_cp_name} rejoined Ready", rejoined))
-    if not rejoined:
-        failures.append(
-            f"Control-plane node {target_cp_name} did not return to Ready "
-            f"within {ETCD_HEALTH_WAIT_TIMEOUT_SECONDS}s after reboot"
+            f"{ETCD_HEALTH_WAIT_TIMEOUT_SECONDS}s after the rebooted node rejoined"
         )
 
     return _nft_result(not failures, summary, fields, "; ".join(failures))
