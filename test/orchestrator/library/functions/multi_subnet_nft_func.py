@@ -34,6 +34,7 @@ from typing import Any
 from ..vars.pxeboot_vars import (
     ETCD_HEALTH_WAIT_TIMEOUT_SECONDS,
     KUBERNETES_LOCAL_ENDPOINT_PORT,
+    NODE_REJOIN_WAIT_TIMEOUT_SECONDS,
     PXEBOOT_COMMANDS,
     RECOVERY_POLL_SECONDS,
 )
@@ -340,7 +341,9 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
     # --- POST-REBOOT phase 1: wait for rebooted node to rejoin Ready ---
     # Must complete before the etcd health check; etcd health requires the
     # rebooted member to be back up before it can report all-healthy.
-    rejoined_deadline = time.time() + ETCD_HEALTH_WAIT_TIMEOUT_SECONDS
+    # Node boot (RHEL 10.2 bare-metal + cloud-init) takes longer than the
+    # etcd raft resync, so use NODE_REJOIN_WAIT_TIMEOUT_SECONDS (15 min).
+    rejoined_deadline = time.time() + NODE_REJOIN_WAIT_TIMEOUT_SECONDS
     rejoined = False
     while time.time() < rejoined_deadline:
         node_check = remote_command(
@@ -356,7 +359,7 @@ def check_etcd_stability_during_cp_restart(host) -> dict[str, Any]:
     if not rejoined:
         failures.append(
             f"Control-plane node {target_cp_name} did not return to Ready "
-            f"within {ETCD_HEALTH_WAIT_TIMEOUT_SECONDS}s after reboot"
+            f"within {NODE_REJOIN_WAIT_TIMEOUT_SECONDS}s after reboot"
         )
 
     # --- POST-REBOOT phase 2: verify etcd cluster is fully healthy ---
